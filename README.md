@@ -1,8 +1,8 @@
 # Inference Kernels from Scratch
 
-A hands-on LLM inference systems repo built from first principles: KV cache, paged KV allocation, Triton kernels, FlashAttention-style tiled attention, PagedAttention-style decode, continuous batching simulation, and INT8 weight-only quantization.
+A hands-on LLM inference systems repo built from first principles: KV cache, paged KV allocation, Triton kernels, FlashAttention-style tiled attention, PagedAttention-style decode, continuous batching simulation, INT8 weight-only quantization, and speculative decoding.
 
-This repo is intentionally educational. The goal is not to replace production kernels from FlashAttention, vLLM, PyTorch SDPA, Marlin, cuBLAS, or vendor libraries. The goal is to make the core mechanisms visible, runnable, benchmarkable, and explainable.
+This repo is intentionally educational. The goal is not to replace production kernels from FlashAttention, vLLM, PyTorch SDPA, Marlin, cuBLAS, TensorRT-LLM, or vendor libraries. The goal is to make the core mechanisms visible, runnable, benchmarkable, and explainable.
 
 Built by **Anay Dongre** while studying LLM inference systems, GPU kernels, quantized inference, and serving internals.
 
@@ -18,6 +18,7 @@ Modern LLM inference speed is controlled by a few recurring ideas:
 - **PagedAttention** avoids requiring contiguous KV cache allocation by reading K/V through block-table indirection.
 - **Continuous batching** improves serving efficiency by evicting finished requests immediately and admitting new requests while other requests continue decoding.
 - **Weight-only quantization** reduces model weight bandwidth by storing weights in INT8/INT4 while keeping activations in FP16/BF16.
+- **Speculative decoding** reduces expensive target-model forward passes by using a cheaper draft model to propose multiple tokens and the target model to verify them.
 - **GEMM is different**: matmul is usually best delegated to cuBLAS/cuBLASLt or specialized tensor-core kernels because vendor kernels exploit tensor cores, deep tiling, pipelining, and algorithm selection.
 
 This repo implements each of those ideas directly.
@@ -36,13 +37,14 @@ This repo implements each of those ideas directly.
 | PagedAttention decode | `05_paged_attention/paged_decode.py` | Block-table lookup, scattered physical KV reads, decode-time attention |
 | Continuous batching | `06_continuous_batching/` | Static vs continuous batching, request admission, dynamic eviction, latency/work comparison |
 | Quantization | `07_quantization/` | INT8 weight-only quantization, per-channel scales, fused dequant + matmul |
-| Benchmarks | `benchmarks/results.md` | Tesla T4 and RTX 5070 Laptop GPU measurements collected during development |
+| Speculative decoding | `08_speculative_decoding/` | Draft/verify loop, acceptance rate, target-forward reduction, correctness vs target greedy |
+| Benchmarks | `benchmarks/results.md` | Tesla T4, RTX 5070 Laptop GPU, and CPU simulator measurements collected during development |
 
 ---
 
 ## Benchmark highlights
 
-Benchmarks were run during development across a **Tesla T4** and an **RTX 5070 Laptop GPU**. Exact timings vary by GPU, CUDA stack, PyTorch/Triton versions, dtype, shape, and kernel path. These numbers are meant as learning artifacts, not production claims.
+Benchmarks were run during development across a **Tesla T4**, an **RTX 5070 Laptop GPU**, and CPU-only simulators. Exact timings vary by GPU, CUDA stack, PyTorch/Triton versions, dtype, shape, and kernel path. These numbers are meant as learning artifacts, not production claims.
 
 | Kernel / System | Best observed result | Key insight |
 |---|---:|---|
@@ -54,6 +56,7 @@ Benchmarks were run during development across a **Tesla T4** and an **RTX 5070 L
 | PagedAttention-style decode | ~2.14x smaller decode case, ~36% KV memory savings | Block-table indirection enables scattered physical KV reads |
 | Continuous batching simulator | 3.19x avg latency improvement, 1.97x total-time speedup, 40.86% work reduction | Evict finished requests and admit new ones dynamically |
 | INT8 weight-only linear | 2.00x weight memory reduction, 1.34x vs PyTorch dequant + matmul | Fused dequant avoids materializing the full `W_deq` matrix |
+| Speculative decoding simulator | 4.57x target-forward reduction with a good draft, 1.78x with a bad draft | Speedup depends on draft-token acceptance rate |
 
 The most important result is conceptual: these implementations make the memory path, compute path, and scheduling path explicit.
 
@@ -119,6 +122,94 @@ It does not yet prove production INT4/INT8 speedups over cuBLAS, because that re
 
 ---
 
+## Speculative decoding result
+
+The speculative decoding demo is CPU-only and uses a toy greedy bigram target model plus a noisier/corrupted draft model. The target model remains the source of truth.
+
+The demo verifies that speculative decoding produces the **same output as target-only greedy decoding** while reducing the number of expensive target-model forward passes.
+
+### Good draft model
+
+Run command:
+
+```bash
+python 08_speculative_decoding/speculative_decode.py --draft-k 4 --draft-noise 0.10 --corrupt-frac 0.05
+```
+
+Results:
+
+| Metric | Result |
+|---|---:|
+| Generated tokens | 64 |
+| Output matches target greedy | True |
+| Target-only forwards | 64 |
+| Speculative target forwards | 14 |
+| Draft forwards | 55 |
+| Proposed draft tokens | 55 |
+| Accepted draft tokens | 51 |
+| Rejected draft tokens | 1 |
+| Acceptance rate | 92.73% |
+| Tokens per target forward | 4.57 |
+| Target forward reduction | 4.57x |
+
+### Medium draft model
+
+Run command:
+
+```bash
+python 08_speculative_decoding/speculative_decode.py --draft-k 4 --draft-noise 0.70 --corrupt-frac 0.30
+```
+
+Results:
+
+| Metric | Result |
+|---|---:|
+| Generated tokens | 64 |
+| Output matches target greedy | True |
+| Target-only forwards | 64 |
+| Speculative target forwards | 20 |
+| Draft forwards | 77 |
+| Proposed draft tokens | 77 |
+| Accepted draft tokens | 45 |
+| Rejected draft tokens | 12 |
+| Acceptance rate | 58.44% |
+| Tokens per target forward | 3.20 |
+| Target forward reduction | 3.20x |
+
+### Bad draft model
+
+Run command:
+
+```bash
+python 08_speculative_decoding/speculative_decode.py --draft-k 4 --draft-noise 1.5 --corrupt-frac 0.70
+```
+
+Results:
+
+| Metric | Result |
+|---|---:|
+| Generated tokens | 64 |
+| Output matches target greedy | True |
+| Target-only forwards | 64 |
+| Speculative target forwards | 36 |
+| Draft forwards | 141 |
+| Proposed draft tokens | 141 |
+| Accepted draft tokens | 29 |
+| Rejected draft tokens | 33 |
+| Acceptance rate | 20.57% |
+| Tokens per target forward | 1.78 |
+| Target forward reduction | 1.78x |
+
+The main lesson:
+
+```text
+Speculative decoding does not change the target model's output in this greedy demo. The target model remains the source of truth.
+
+The draft model proposes several tokens cheaply. The target model verifies those tokens in one pass. If many draft tokens are accepted, each target forward produces multiple final tokens. If many draft tokens are rejected, speculative decoding collapses toward normal decoding plus wasted draft work.
+```
+
+---
+
 ## Core conceptual distinctions
 
 ### FlashAttention vs PagedAttention
@@ -162,6 +253,30 @@ Together, they explain a large part of modern LLM serving systems:
 PagedAttention       = KV memory layout
 Continuous batching = serving scheduler
 FlashAttention      = attention compute
+```
+
+### Speculative decoding vs continuous batching
+
+**Continuous batching** improves serving throughput across many requests:
+
+```text
+Which requests should be active in this decode step?
+```
+
+**Speculative decoding** improves per-request generation efficiency:
+
+```text
+Can one target-model verification step produce multiple accepted tokens?
+```
+
+They solve different problems and can be used together.
+
+In a real serving engine:
+
+```text
+continuous batching schedules many active requests
+speculative decoding changes how each request advances
+paged KV / TransKV-style logic manages the extra KV-cache pressure from draft and target verification paths
 ```
 
 ### Quantization method vs quantized kernel
@@ -789,6 +904,95 @@ The scheduler does **not** know true output length upfront. In the simulator, `h
 
 ---
 
+## How speculative decoding works
+
+Normal autoregressive decoding uses the target model once per generated token:
+
+```text
+target forward -> one token
+target forward -> one token
+target forward -> one token
+...
+```
+
+Speculative decoding uses two models:
+
+```text
+draft model  = smaller/cheaper model that proposes tokens
+target model = larger/source-of-truth model that verifies tokens
+```
+
+The loop is:
+
+```text
+1. Draft model proposes k tokens autoregressively.
+2. Target model verifies those k tokens in one forward pass.
+3. Matching draft tokens are accepted.
+4. At the first mismatch, the target token is used instead.
+5. If all draft tokens are accepted, the target can provide one additional bonus token.
+```
+
+The key property:
+
+```text
+The target model remains the source of truth.
+```
+
+In this repo's greedy toy demo, the speculative output exactly matches target-only greedy decoding for good, medium, and bad draft settings.
+
+Speculative decoding helps when:
+
+```text
+draft model is much cheaper than target model
+draft predictions are frequently accepted
+target verification can check multiple positions in parallel
+KV-cache overhead is managed carefully
+```
+
+Speculative decoding hurts or gives weak gains when:
+
+```text
+draft model is too inaccurate
+acceptance rate is low
+draft overhead is too high
+KV-cache management overhead dominates
+```
+
+---
+
+## Speculative decoding and KV cache pressure
+
+Speculative decoding creates extra KV-cache complexity.
+
+Normal decode appends one token at a time:
+
+```text
+target accepts one token -> append one token's KV
+```
+
+Speculative decoding may temporarily evaluate several draft tokens:
+
+```text
+draft proposes k tokens
+target verifies k tokens
+some prefix is accepted
+remaining draft tokens are rejected
+```
+
+That means the system must handle temporary or rollbackable KV states. If a draft token is rejected, its KV entries should not permanently remain in the accepted target sequence.
+
+This is why speculative decoding connects directly to KV-cache memory-management work:
+
+```text
+Accepted draft tokens -> keep/commit KV
+Rejected draft suffix -> discard/free/rollback KV
+Target correction token -> append correct KV
+```
+
+The serving system must make this efficient, especially under continuous batching where many requests may speculate concurrently.
+
+---
+
 ## Repo structure
 
 ```text
@@ -821,6 +1025,8 @@ inference-kernels/
 ├── 07_quantization/
 │   ├── README.md
 │   └── quant_linear_triton.py
+├── 08_speculative_decoding/
+│   └── speculative_decode.py
 ├── benchmarks/
 │   └── results.md
 └── scripts/
@@ -868,6 +1074,15 @@ python 01_kv_cache/cached_generation.py
 python 02_paged_kv/paged_cache_demo.py
 python 04_flash_attention/online_softmax.py
 python 06_continuous_batching/simulate.py
+python 08_speculative_decoding/speculative_decode.py
+```
+
+Run speculative decoding quality sweep:
+
+```bash
+python 08_speculative_decoding/speculative_decode.py --draft-k 4 --draft-noise 0.10 --corrupt-frac 0.05
+python 08_speculative_decoding/speculative_decode.py --draft-k 4 --draft-noise 0.70 --corrupt-frac 0.30
+python 08_speculative_decoding/speculative_decode.py --draft-k 4 --draft-noise 1.5 --corrupt-frac 0.70
 ```
 
 ---
@@ -884,6 +1099,7 @@ The repo is ordered to build intuition:
 6. **PagedAttention decode**: block-table lookup over scattered KV blocks.
 7. **Continuous batching**: request scheduling, dynamic eviction, admission, latency/work comparison.
 8. **Quantized inference**: weight-only quantization, per-channel scales, fused dequantization, and why production INT4 needs specialized tensor-core kernels.
+9. **Speculative decoding**: draft/verify loop, acceptance rate, target-forward reduction, and KV-cache implications.
 
 ---
 
@@ -933,6 +1149,18 @@ If the runtime first creates a full `W_deq` matrix and then runs matmul, it writ
 
 AWQ and GPTQ decide how to quantize weights with low accuracy loss. They do not automatically make inference fast. To get speedups, the runtime needs specialized kernels that can unpack low-bit weights, apply scales/zero-points, feed tensor cores efficiently, and avoid materializing dequantized weights. Marlin-style kernels solve this kernel-side problem.
 
+### How does speculative decoding work?
+
+A smaller draft model proposes multiple tokens. The larger target model verifies those proposed tokens in one forward pass. Matching draft tokens are accepted. At the first mismatch, the target token is used instead. If all proposed tokens are accepted, the target can provide an extra bonus token. The target model remains the source of truth, so output correctness is preserved.
+
+### When does speculative decoding help?
+
+Speculative decoding helps when the draft model is much cheaper than the target model and has a high acceptance rate. A high acceptance rate means each expensive target forward can produce multiple final tokens. If the draft model is poor, the target rejects often and the speedup collapses.
+
+### How does speculative decoding affect KV cache?
+
+Speculative decoding creates temporary KV-cache states. Accepted draft tokens can be committed, but rejected draft suffixes must be discarded or rolled back. The target correction token then needs to be appended. This makes speculative decoding closely tied to KV-cache memory management and paged allocation.
+
 ---
 
 ## Current limitations
@@ -944,6 +1172,7 @@ This is a learning repo, not a production inference engine.
 - PagedAttention decode kernel demonstrates block-table indirection but does not implement a full production allocator or serving runtime.
 - Continuous batching simulator is CPU-only and models scheduling behavior, not actual GPU execution.
 - INT8 quantization kernel demonstrates fused dequantization, but the RTX 50-series compatibility path avoids `tl.dot` and tensor-core lowering.
+- Speculative decoding demo is CPU-only and uses toy greedy bigram models to explain the draft/verify loop.
 - INT4 packing, group-wise scales, zero-points, AWQ/GPTQ formats, and Marlin-style scheduling are not implemented yet.
 - Benchmarks are development runs and should be re-run on the target GPU.
 
@@ -951,11 +1180,11 @@ This is a learning repo, not a production inference engine.
 
 ## Next planned additions
 
+- `08_speculative_decoding/README.md` with a deeper explanation of draft/verify, acceptance rate, and KV-cache rollback.
 - INT4 packing/unpacking demo.
 - Group-wise scales and zero-points.
 - Tensor-core-friendly quantized matmul path when Triton SM120 support is stable.
-- Speculative decoding demo.
-- Mini inference server/capstone that ties KV cache, paged allocation, scheduling, quantization, and decode together.
+- Mini inference server/capstone that ties KV cache, paged allocation, scheduling, quantization, speculative decoding, and decode together.
 - Nsight Compute profiling notes.
 
 ---
